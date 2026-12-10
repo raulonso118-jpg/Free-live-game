@@ -1,0 +1,56 @@
+import subprocess
+import os
+import ctypes
+import numpy as np
+
+# Rutas absolutas del proyecto
+DIR_ACTUAL = os.path.dirname(os.path.abspath(__file__))
+ARCHIVO_CPP = os.path.join(DIR_ACTUAL, "procesamiento.cpp")
+LIBRERIA_SO = os.path.join(DIR_ACTUAL, "libprocesamiento.so")
+
+def recompilar_libreria():
+    print("Compilando librería nativa en 64 bits...")
+    
+    # Comando de compilación optimizado para Android
+    comando = [
+        "clang++",
+        "-shared",
+        "-fPIC",
+        "-O3",
+        "-std=c++17",
+        ARCHIVO_CPP,
+        "-o", LIBRERIA_SO,
+        "-lm",
+        "-llog"
+    ]
+    
+    try:
+        resultado = subprocess.run(comando, check=True, capture_output=True, text=True)
+        print("¡Compilado con éxito!")
+        print(f"Librería generada en: {LIBRERIA_SO}\n")
+    except subprocess.CalledProcessError as e:
+        print("Error durante la compilación:")
+        print(e.stderr)
+        return False
+    return True
+
+# 1. Recompilar
+if recompilar_libreria():
+    # 2. Cargar la librería nativa
+    lib = ctypes.CDLL(LIBRERIA_SO)
+    
+    # Define la firma de la función de activación 211
+    lib.aplicar_activacion_211.argtypes = [
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int
+    ]
+    lib.aplicar_activacion_211.restype = None
+
+    # Prueba con un vector NumPy
+    datos = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float32)
+    ptr_datos = datos.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    
+    # Ejecutar en C++
+    lib.aplicar_activacion_211(ptr_datos, len(datos))
+    
+    print("Resultado activación 211:", datos)
