@@ -2,6 +2,77 @@ import pygame
 import random
 from arxez_engine import MotorGrafico, BotonTactil, MenuInventario, Entidad, DEFINICION_BLOQUES, KEYS_MATERIALES
 
+
+def seleccionar_modo():
+    pygame.init()
+    pantalla = pygame.display.set_mode((960, 640), pygame.RESIZABLE)
+    pygame.display.set_caption("Arxez Engine")
+    reloj = pygame.time.Clock()
+    fuente_titulo = pygame.font.Font(None, 64)
+    fuente_boton = pygame.font.Font(None, 40)
+
+    while True:
+        modo = None
+        while modo is None:
+            ancho, alto = pantalla.get_size()
+            for evento in pygame.event.get():
+                if evento.type == pygame.QUIT:
+                    pygame.quit()
+                    return None
+                if evento.type == pygame.KEYDOWN:
+                    if evento.key == pygame.K_ESCAPE:
+                        pygame.quit()
+                        return None
+                    if evento.key == pygame.K_1:
+                        modo = "2d"
+                    elif evento.key == pygame.K_2:
+                        modo = "3d"
+                    continue
+                elif evento.type == pygame.MOUSEBUTTONDOWN:
+                    x, y = evento.pos
+                elif evento.type == pygame.FINGERDOWN:
+                    x = int(evento.x * ancho)
+                    y = int(evento.y * alto)
+                else:
+                    continue
+
+                boton_2d = pygame.Rect(ancho // 2 - 180, alto // 2 - 35, 360, 76)
+                boton_3d = pygame.Rect(ancho // 2 - 180, alto // 2 + 65, 360, 76)
+                if boton_2d.collidepoint(x, y):
+                    modo = "2d"
+                elif boton_3d.collidepoint(x, y):
+                    modo = "3d"
+
+            pantalla.fill((17, 26, 38))
+            titulo = fuente_titulo.render("ARXEZ ENGINE", True, (225, 242, 232))
+            pantalla.blit(titulo, titulo.get_rect(center=(ancho // 2, alto // 3)))
+
+            for texto, rect in (
+                ("1  -  Juego 2D", pygame.Rect(ancho // 2 - 180, alto // 2 - 35, 360, 76)),
+                ("2  -  Prototipo 3D", pygame.Rect(ancho // 2 - 180, alto // 2 + 65, 360, 76)),
+            ):
+                pygame.draw.rect(pantalla, (34, 65, 59), rect, border_radius=12)
+                pygame.draw.rect(pantalla, (145, 210, 183), rect, 2, border_radius=12)
+                etiqueta = fuente_boton.render(texto, True, (245, 248, 242))
+                pantalla.blit(etiqueta, etiqueta.get_rect(center=rect.center))
+
+            pygame.display.flip()
+            reloj.tick(30)
+
+        if modo == "2d":
+            return modo
+
+        from prototipo_3d import main as ejecutar_prototipo_3d
+
+        ejecutar_prototipo_3d()
+        pygame.init()
+        pantalla = pygame.display.set_mode((960, 640), pygame.RESIZABLE)
+        pygame.display.set_caption("Arxez Engine")
+        reloj = pygame.time.Clock()
+        fuente_titulo = pygame.font.Font(None, 64)
+        fuente_boton = pygame.font.Font(None, 40)
+
+
 # VARIABLES DE ESTADO DEL JUEGO
 TAM_BLOQUE = 70
 matriz_bloques = {}
@@ -11,7 +82,7 @@ idx_material = 4
 jugador_moviendo_izq = False
 jugador_moviendo_der = False
 
-if __name__ == "__main__":
+if __name__ == "__main__" and seleccionar_modo() == "2d":
     app = MotorGrafico()
     
     key_inicial = KEYS_MATERIALES[idx_material]
@@ -110,7 +181,9 @@ if __name__ == "__main__":
         for pos in list(bloques_activos):
             if pos not in matriz_bloques: continue
             chunk_bloque = (pos[0] // (TAM_BLOQUE * app.tam_chunk), pos[1] // (TAM_BLOQUE * app.tam_chunk))
-            if chunk_bloque not in app.chunks_activos: continue
+            if chunk_bloque not in app.chunks_activos:
+                nuevos_activos.add(pos)
+                continue
 
             datos_curr = matriz_bloques[pos]
             meta = DEFINICION_BLOQUES[datos_curr['id']]

@@ -218,6 +218,7 @@ class MotorGrafico:
         self.delay_entorno = 70  
         self.tam_chunk = 16
         self.chunks_activos = set()
+        self.elemento_tactil_presionado = None
 
     def registrar_ui(self, elemento):
         self.elementos_ui.append(elemento)
@@ -259,6 +260,7 @@ class MotorGrafico:
                             if elemento.verificar_toque(tx, ty):
                                 al_dar_toque_cb(tx, ty, interfaz=elemento, presionado=True)
                                 toque_interfaz = True
+                                self.elemento_tactil_presionado = elemento
                                 break
                                 
                     if not toque_interfaz and not menu_ref.visible:
@@ -272,10 +274,14 @@ class MotorGrafico:
                         
                 elif evento.type == pygame.MOUSEBUTTONUP:
                     tx, ty = evento.pos
-                    for elemento in self.elementos_ui:
-                        if elemento.verificar_toque(tx, ty):
-                            al_dar_toque_cb(tx, ty, interfaz=elemento, presionado=False)
-                            break
+                    if self.elemento_tactil_presionado is not None:
+                        al_dar_toque_cb(
+                            tx,
+                            ty,
+                            interfaz=self.elemento_tactil_presionado,
+                            presionado=False
+                        )
+                        self.elemento_tactil_presionado = None
 
             actualizar_logica_cb()
             
@@ -336,9 +342,6 @@ class MotorGrafico:
                             for oy in range(-tam_bloque, tam_bloque * 3, tam_bloque):
                                 bx = inicio_x + ox
                                 by = inicio_y + oy
-                                chunk_actual = (bx // (tam_bloque * self.tam_chunk), by // (tam_bloque * self.tam_chunk))
-                                if chunk_actual not in self.chunks_activos:
-                                    continue
                                 if (bx, by) in matriz_bloques:
                                     b_meta_col = DEFINICION_BLOQUES[matriz_bloques[(bx, by)]['id']]
                                     if b_meta_col['tipo'] not in ['fluido', 'flora']:
