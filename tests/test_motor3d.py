@@ -1,11 +1,13 @@
 import unittest
 
 from motor3d import (
+    AdaptiveQualityController,
     Camera3D,
     Mat4,
     Mesh,
     RenderCore,
     Vec3,
+    VoxelInventory,
     VoxelPlayer,
     VoxelTerrainMesh,
     create_box_mesh,
@@ -52,6 +54,26 @@ class Motor3DTests(unittest.TestCase):
     def test_invalid_framebuffer_dimensions_are_rejected(self):
         with self.assertRaises(ValueError):
             RenderCore(0, 8)
+
+    def test_adaptive_quality_lowers_under_load_and_recovers_with_headroom(self):
+        quality = AdaptiveQualityController(3)
+
+        for _ in range(4):
+            self.assertEqual(quality.update(32), 3)
+        self.assertEqual(quality.update(32), 2)
+
+        for _ in range(89):
+            self.assertEqual(quality.update(12), 2)
+        self.assertEqual(quality.update(12), 3)
+
+    def test_manual_quality_selection_sets_a_new_adaptive_limit(self):
+        quality = AdaptiveQualityController(3)
+        quality.select(1)
+
+        for _ in range(120):
+            quality.update(5)
+
+        self.assertEqual(quality.current_index, 1)
 
     def test_look_at_places_target_in_front_of_camera(self):
         view = Mat4.look_at(Vec3(0, 0, 5), Vec3(0, 0, 0))
@@ -125,11 +147,81 @@ class Motor3DTests(unittest.TestCase):
         )
 
         self.assertEqual(hit, ((4, 0, 4), (4, 0, 5)))
+        self.assertEqual(terrain.block_type(hit[0]), "grass")
         self.assertTrue(terrain.add_block(hit[1]))
+        self.assertEqual(terrain.block_type(hit[1]), "dirt")
         self.assertFalse(terrain.add_block(hit[1]))
-        self.assertTrue(terrain.remove_block(hit[0]))
+        self.assertEqual(terrain.remove_block(hit[0]), "grass")
         self.assertFalse(terrain.remove_block(hit[0]))
         self.assertIsNone(terrain.surface_height(0, 0))
+
+    def test_water_flows_down_and_does_not_raise_the_ground(self):
+        ground = {(x, 0, z) for x in range(3) for z in range(3)}
+        terrain = VoxelTerrainMesh(3, 3, ground, offset_y=0)
+        terrain.add_block((1, 3, 1), "water")
+
+        self.assertTrue(terrain.flow_fluids(max_updates=1))
+
+        self.assertIsNone(terrain.block_type((1, 3, 1)))
+        self.assertEqual(terrain.block_type((1, 2, 1)), "water")
+        self.assertEqual(terrain.surface_height(0, 0), 1)
+
+    def test_water_spreads_sideways_with_a_finite_level(self):
+        ground = {(x, 0, z) for x in range(3) for z in range(3)}
+        terrain = VoxelTerrainMesh(3, 3, ground, offset_y=0)
+        terrain.add_block((1, 1, 1), "water")
+
+        self.assertTrue(terrain.flow_fluids(max_updates=1))
+
+        self.assertEqual(terrain.fluid_levels[(1, 1, 1)], 3)
+        self.assertEqual(terrain.fluid_levels[(0, 1, 1)], 1)
+
+    def test_water_does_not_block_player_collision(self):
+        ground = {(x, 0, z) for x in range(3) for z in range(3)}
+        terrain = VoxelTerrainMesh(3, 3, ground, offset_y=0)
+        terrain.add_block((1, 1, 1), "water")
+        player = VoxelPlayer(terrain)
+
+        self.assertFalse(player.intersects_block(terrain, (1, 1, 1)))
+
+    def test_inventory_collects_selects_and_consumes_blocks(self):
+        inventory = VoxelInventory()
+
+        self.assertEqual(inventory.total(), 0)
+        self.assertFalse(inventory.consume_selected())
+        inventory.add("stone")
+        self.assertEqual(inventory.selected_type, "stone")
+        inventory.add("dirt", 2)
+        self.assertEqual(inventory.total(), 3)
+        self.assertEqual(inventory.select_next_available(), "dirt")
+        self.assertTrue(inventory.consume_selected())
+        self.assertEqual(inventory.count("dirt"), 1)
+        self.assertTrue(inventory.consume_selected())
+        self.assertEqual(inventory.selected_type, "stone")
+
+    def test_mined_block_can_be_placed_back_and_spends_inventory(self):
+        terrain = create_voxel_terrain(12, 12)
+        player = VoxelPlayer(terrain)
+        inventory = VoxelInventory()
+        camera = Camera3D()
+        camera.follow(
+            player.position,
+            distance=6,
+            height=0.6,
+            look_height=1.15,
+        )
+        ray = camera.screen_ray(0, -0.36, 60, 4 / 3)
+        target = terrain.raycast(camera.position, ray, 8)
+        self.assertIsNotNone(target)
+
+        hit_block, adjacent_block = target
+        mined_type = terrain.remove_block(hit_block)
+        inventory.add(mined_type)
+        self.assertIsNone(terrain.raycast(camera.position, ray, 8))
+
+        self.assertTrue(inventory.place_block(terrain, player, adjacent_block))
+        self.assertEqual(terrain.block_type(adjacent_block), mined_type)
+        self.assertEqual(inventory.count(mined_type), 0)
 
     def test_player_prevents_placing_blocks_inside_its_body(self):
         terrain = VoxelTerrainMesh(

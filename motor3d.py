@@ -261,6 +261,8 @@ class VoxelPlayer:
         return max(floors)
 
     def intersects_block(self, terrain, block):
+        if terrain.block_type(block) == "water":
+            return False
         min_x, min_y, min_z, max_x, max_y, max_z = terrain.block_world_bounds(block)
         player_min_x = self.position.x - self.radius
         player_max_x = self.position.x + self.radius
@@ -341,6 +343,193 @@ class Mesh:
         self.cull_backfaces = cull_backfaces
 
 
+BLOCK_TYPES = (
+    "grass",
+    "dirt",
+    "stone",
+    "wood",
+    "leaves",
+    "wool",
+    "sand",
+    "gravel",
+    "water",
+)
+BLOCK_NAMES = {
+    "grass": "Pasto",
+    "dirt": "Tierra",
+    "stone": "Piedra",
+    "wood": "Madera",
+    "leaves": "Hojas",
+    "wool": "Lana",
+    "sand": "Arena",
+    "gravel": "Grava",
+    "water": "Agua",
+}
+SOLID_BLOCK_TYPES = frozenset(BLOCK_TYPES) - {"water"}
+MAX_FLUID_LEVEL = 4
+BLOCK_FACE_COLORS = {
+    "grass": ((78, 165, 75), (116, 112, 64)),
+    "dirt": ((132, 88, 59), (132, 88, 59)),
+    "stone": ((145, 150, 155), (91, 101, 111)),
+    "wood": ((141, 110, 99), (120, 84, 67)),
+    "leaves": ((56, 142, 60), (45, 115, 49)),
+    "wool": ((236, 240, 241), (205, 210, 211)),
+    "sand": ((241, 196, 15), (210, 168, 30)),
+    "gravel": ((125, 125, 125), (105, 105, 105)),
+    "water": ((55, 145, 205), (38, 115, 180)),
+}
+
+
+class AdaptiveQualityController:
+    """Reduce render resolution under load and restore it after sustained headroom."""
+
+    def __init__(
+        self,
+        selected_index,
+        minimum_index=0,
+        maximum_index=3,
+        overload_ms=28.0,
+        recovery_ms=18.0,
+        frames_to_lower=5,
+        frames_to_raise=90,
+    ):
+        self.minimum_index = minimum_index
+        self.maximum_index = maximum_index
+        self.overload_ms = float(overload_ms)
+        self.recovery_ms = float(recovery_ms)
+        self.frames_to_lower = frames_to_lower
+        self.frames_to_raise = frames_to_raise
+        if (
+            isinstance(minimum_index, bool)
+            or isinstance(maximum_index, bool)
+            or not isinstance(minimum_index, int)
+            or not isinstance(maximum_index, int)
+            or minimum_index < 0
+            or maximum_index < minimum_index
+        ):
+            raise ValueError("El rango de calidad no es válido")
+        if (
+            not math.isfinite(self.overload_ms)
+            or not math.isfinite(self.recovery_ms)
+            or self.recovery_ms < 0
+            or self.overload_ms <= self.recovery_ms
+        ):
+            raise ValueError("Los límites de rendimiento no son válidos")
+        if (
+            isinstance(frames_to_lower, bool)
+            or isinstance(frames_to_raise, bool)
+            or not isinstance(frames_to_lower, int)
+            or not isinstance(frames_to_raise, int)
+            or frames_to_lower < 1
+            or frames_to_raise < 1
+        ):
+            raise ValueError("Los contadores de cuadros deben ser positivos")
+        self.selected_index = selected_index
+        self.current_index = selected_index
+        self._slow_frames = 0
+        self._fast_frames = 0
+        self._validate_index(selected_index)
+
+    def _validate_index(self, index):
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or index < self.minimum_index
+            or index > self.maximum_index
+        ):
+            raise ValueError("El nivel de calidad está fuera de rango")
+
+    def select(self, index):
+        self._validate_index(index)
+        self.selected_index = index
+        self.current_index = index
+        self._slow_frames = 0
+        self._fast_frames = 0
+
+    def update(self, frame_time_ms):
+        frame_time_ms = float(frame_time_ms)
+        if not math.isfinite(frame_time_ms) or frame_time_ms < 0:
+            raise ValueError("El tiempo de cuadro debe ser finito y no negativo")
+
+        if frame_time_ms >= self.overload_ms:
+            self._slow_frames += 1
+            self._fast_frames = 0
+            if (
+                self._slow_frames >= self.frames_to_lower
+                and self.current_index > self.minimum_index
+            ):
+                self.current_index -= 1
+                self._slow_frames = 0
+        elif (
+            frame_time_ms <= self.recovery_ms
+            and self.current_index < self.selected_index
+        ):
+            self._fast_frames += 1
+            self._slow_frames = 0
+            if self._fast_frames >= self.frames_to_raise:
+                self.current_index += 1
+                self._fast_frames = 0
+        else:
+            self._slow_frames = 0
+            self._fast_frames = 0
+        return self.current_index
+
+
+class VoxelInventory:
+    """Inventario pequeño de bloques minados para construir."""
+
+    def __init__(self):
+        self.counts = {block_type: 0 for block_type in BLOCK_TYPES}
+        self.selected_type = BLOCK_TYPES[0]
+
+    def count(self, block_type):
+        if block_type not in self.counts:
+            raise ValueError(f"Tipo de bloque desconocido: {block_type}")
+        return self.counts[block_type]
+
+    def add(self, block_type, amount=1):
+        if block_type not in self.counts:
+            raise ValueError(f"Tipo de bloque desconocido: {block_type}")
+        if amount <= 0:
+            raise ValueError("La cantidad agregada debe ser positiva")
+        had_blocks = self.total() > 0
+        self.counts[block_type] += amount
+        if not had_blocks:
+            self.selected_type = block_type
+
+    def consume_selected(self):
+        if self.count(self.selected_type) <= 0:
+            return False
+        self.counts[self.selected_type] -= 1
+        if self.count(self.selected_type) == 0 and self.total() > 0:
+            self.select_next_available()
+        return True
+
+    def select_next_available(self):
+        start = BLOCK_TYPES.index(self.selected_type)
+        for offset in range(1, len(BLOCK_TYPES) + 1):
+            block_type = BLOCK_TYPES[(start + offset) % len(BLOCK_TYPES)]
+            if self.count(block_type) > 0:
+                self.selected_type = block_type
+                return block_type
+        return None
+
+    def place_block(self, terrain, player, position):
+        if self.count(self.selected_type) <= 0:
+            return False
+        if not terrain.block_in_bounds(position) or position in terrain.blocks:
+            return False
+        if player.intersects_block(terrain, position):
+            return False
+        if not terrain.add_block(position, self.selected_type):
+            return False
+        self.consume_selected()
+        return True
+
+    def total(self):
+        return sum(self.counts.values())
+
+
 class VoxelTerrainMesh(Mesh):
     """Render mesh with a height map used for player ground collision."""
 
@@ -353,18 +542,72 @@ class VoxelTerrainMesh(Mesh):
         ((0, 0, 1), ((0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))),
     )
 
-    def __init__(self, width, depth, blocks, offset_y=1.5):
+    def __init__(
+        self,
+        width,
+        depth,
+        blocks,
+        offset_y=1.5,
+        block_types=None,
+        fluid_levels=None,
+    ):
         super().__init__([], [], [], [], cull_backfaces=True)
         self.width = width
         self.depth = depth
-        self.blocks = set(blocks)
         self.offset_y = offset_y
+        self.blocks = {tuple(block): "dirt" for block in blocks}
+        self._assign_default_block_types()
+        if block_types is not None:
+            for block, block_type in block_types.items():
+                block = tuple(block)
+                if block not in self.blocks:
+                    raise ValueError("El guardado asigna material a un bloque inexistente")
+                if block_type not in BLOCK_TYPES:
+                    raise ValueError(f"Tipo de bloque desconocido: {block_type}")
+                self.blocks[block] = block_type
+        self.fluid_levels = {
+            block: MAX_FLUID_LEVEL
+            for block, block_type in self.blocks.items()
+            if block_type == "water"
+        }
+        if fluid_levels is not None:
+            for block, level in fluid_levels.items():
+                block = tuple(block)
+                if self.blocks.get(block) != "water":
+                    raise ValueError("El nivel de fluido requiere un bloque de agua")
+                if (
+                    isinstance(level, bool)
+                    or not isinstance(level, int)
+                    or not 1 <= level <= MAX_FLUID_LEVEL
+                ):
+                    raise ValueError("El nivel de agua está fuera de rango")
+                self.fluid_levels[block] = level
         self.heights = []
         self.rebuild_mesh()
 
+    def _assign_default_block_types(self):
+        heights = [[0 for _ in range(self.depth)] for _ in range(self.width)]
+        for (x, y, z), block_type in self.blocks.items():
+            if block_type not in SOLID_BLOCK_TYPES:
+                continue
+            if 0 <= x < self.width and 0 <= z < self.depth:
+                heights[x][z] = max(heights[x][z], y + 1)
+
+        for x, y, z in self.blocks:
+            if not (0 <= x < self.width and 0 <= z < self.depth):
+                raise ValueError("Los bloques iniciales deben estar dentro del terreno")
+            if y == heights[x][z] - 1:
+                self.blocks[(x, y, z)] = "grass"
+            elif y == 0:
+                self.blocks[(x, y, z)] = "stone"
+            else:
+                self.blocks[(x, y, z)] = "dirt"
+
     def rebuild_mesh(self):
         heights = [[0 for _ in range(self.depth)] for _ in range(self.width)]
-        for x, y, z in self.blocks:
+        for (x, y, z), block_type in self.blocks.items():
+            if block_type not in SOLID_BLOCK_TYPES:
+                continue
             if 0 <= x < self.width and 0 <= z < self.depth:
                 heights[x][z] = max(heights[x][z], y + 1)
 
@@ -387,6 +630,7 @@ class VoxelTerrainMesh(Mesh):
 
         for block in self.blocks:
             x, y, z = block
+            block_type = self.blocks[block]
             for direction, corners in self.FACE_DEFINITIONS:
                 neighbor = (
                     x + direction[0],
@@ -405,17 +649,12 @@ class VoxelTerrainMesh(Mesh):
                     (indices[0], indices[2], indices[3]),
                 ))
 
-                surface_block = y == heights[x][z] - 1
                 if direction == (0, 1, 0):
-                    face_color = (78, 165, 75)
+                    face_color = BLOCK_FACE_COLORS[block_type][0]
                 elif direction == (0, -1, 0):
                     face_color = (54, 51, 47)
-                elif surface_block:
-                    face_color = (116, 112, 64)
-                elif y == 0:
-                    face_color = (91, 101, 111)
                 else:
-                    face_color = (132, 88, 59)
+                    face_color = BLOCK_FACE_COLORS[block_type][1]
                 face_colors.extend((face_color, face_color))
 
         self.vertices = vertices
@@ -441,19 +680,65 @@ class VoxelTerrainMesh(Mesh):
             and y >= 0
         )
 
-    def add_block(self, block):
+    def add_block(self, block, block_type="dirt"):
+        if block_type not in BLOCK_TYPES:
+            raise ValueError(f"Tipo de bloque desconocido: {block_type}")
         if not self.block_in_bounds(block) or block in self.blocks:
             return False
-        self.blocks.add(block)
+        self.blocks[block] = block_type
+        if block_type == "water":
+            self.fluid_levels[block] = MAX_FLUID_LEVEL
         self.rebuild_mesh()
         return True
 
     def remove_block(self, block):
         if block not in self.blocks:
-            return False
-        self.blocks.remove(block)
+            return None
+        block_type = self.blocks.pop(block)
+        self.fluid_levels.pop(block, None)
         self.rebuild_mesh()
-        return True
+        return block_type
+
+    def block_type(self, block):
+        return self.blocks.get(block)
+
+    def flow_fluids(self, max_updates=16):
+        if isinstance(max_updates, bool) or not isinstance(max_updates, int) or max_updates < 1:
+            raise ValueError("max_updates debe ser un entero positivo")
+
+        water_blocks = list(self.fluid_levels)
+        changed = False
+        for block in water_blocks[:max_updates]:
+            if self.blocks.get(block) != "water":
+                continue
+            x, y, z = block
+            below = (x, y - 1, z)
+            if self.block_in_bounds(below) and below not in self.blocks:
+                self.blocks[below] = "water"
+                self.fluid_levels[below] = self.fluid_levels.pop(block)
+                del self.blocks[block]
+                changed = True
+                continue
+
+            level = self.fluid_levels[block]
+            if level <= 1:
+                continue
+            for neighbor in (
+                (x - 1, y, z),
+                (x + 1, y, z),
+                (x, y, z - 1),
+                (x, y, z + 1),
+            ):
+                if self.block_in_bounds(neighbor) and neighbor not in self.blocks:
+                    self.blocks[neighbor] = "water"
+                    self.fluid_levels[block] = level - 1
+                    self.fluid_levels[neighbor] = 1
+                    changed = True
+                    break
+
+        if changed:
+            self.rebuild_mesh()
+        return changed
 
     def raycast(self, origin, direction, max_distance=6.0):
         direction = direction.normalize()
@@ -513,7 +798,7 @@ class VoxelTerrainMesh(Mesh):
 
 
 class RenderCore:
-    """Rasterizador wireframe pequeño para validar el motor 3D."""
+    """Rasterizador por software de triángulos y aristas para el motor 3D."""
 
     def __init__(self, width, height):
         if width <= 0 or height <= 0:
@@ -637,42 +922,70 @@ class RenderCore:
         if min_x > max_x or min_y > max_y:
             return
 
-        red, green, blue = self._color_bytes(color)
+        red, green, blue = (
+            max(0, min(255, int(channel)))
+            for channel in color
+        )
         framebuffer = self.framebuffer
         depth_buffer = self.depth_buffer
         area_sign = 1.0 if area > 0 else -1.0
-        inverse_area = 1.0 / area
+        inverse_area = 1.0 / abs(area)
+        edge_a_dx = (by - cy) * area_sign
+        edge_a_dy = (cx - bx) * area_sign
+        edge_b_dx = (cy - ay) * area_sign
+        edge_b_dy = (ax - cx) * area_sign
+        edge_c_dx = (ay - by) * area_sign
+        edge_c_dy = (bx - ax) * area_sign
+        sample_x = min_x + 0.5
+        sample_y = min_y + 0.5
+        row_a = (
+            (cx - bx) * (sample_y - by)
+            - (cy - by) * (sample_x - bx)
+        ) * area_sign
+        row_b = (
+            (ax - cx) * (sample_y - cy)
+            - (ay - cy) * (sample_x - cx)
+        ) * area_sign
+        row_c = (
+            (bx - ax) * (sample_y - ay)
+            - (by - ay) * (sample_x - ax)
+        ) * area_sign
+        depth_row = (
+            row_a * az + row_b * bz + row_c * cz
+        ) * inverse_area
+        depth_dx = (
+            edge_a_dx * az + edge_b_dx * bz + edge_c_dx * cz
+        ) * inverse_area
+        depth_dy = (
+            edge_a_dy * az + edge_b_dy * bz + edge_c_dy * cz
+        ) * inverse_area
+        row_depth = (depth_row + 1.0) * 0.5
+        depth_step_x = depth_dx * 0.5
+        depth_step_y = depth_dy * 0.5
 
         for y in range(min_y, max_y + 1):
-            sample_y = y + 0.5
-            for x in range(min_x, max_x + 1):
-                sample_x = x + 0.5
-                weight_a = (
-                    (cx - bx) * (sample_y - by)
-                    - (cy - by) * (sample_x - bx)
-                ) * area_sign
-                weight_b = (
-                    (ax - cx) * (sample_y - cy)
-                    - (ay - cy) * (sample_x - cx)
-                ) * area_sign
-                weight_c = (
-                    (bx - ax) * (sample_y - ay)
-                    - (by - ay) * (sample_x - ax)
-                ) * area_sign
-                if weight_a < 0.0 or weight_b < 0.0 or weight_c < 0.0:
-                    continue
-
-                depth = (
-                    weight_a * az + weight_b * bz + weight_c * cz
-                ) * (area_sign * inverse_area)
-                depth = (depth + 1.0) * 0.5
-                pixel_index = y * self.width + x
-                if 0.0 <= depth < depth_buffer[pixel_index]:
-                    depth_buffer[pixel_index] = depth
-                    color_index = pixel_index * 3
-                    framebuffer[color_index] = red
-                    framebuffer[color_index + 1] = green
-                    framebuffer[color_index + 2] = blue
+            weight_a = row_a
+            weight_b = row_b
+            weight_c = row_c
+            depth = row_depth
+            pixel_index = y * self.width + min_x
+            for _x in range(min_x, max_x + 1):
+                if weight_a >= 0.0 and weight_b >= 0.0 and weight_c >= 0.0:
+                    if 0.0 <= depth < depth_buffer[pixel_index]:
+                        depth_buffer[pixel_index] = depth
+                        color_index = pixel_index * 3
+                        framebuffer[color_index] = red
+                        framebuffer[color_index + 1] = green
+                        framebuffer[color_index + 2] = blue
+                weight_a += edge_a_dx
+                weight_b += edge_b_dx
+                weight_c += edge_c_dx
+                depth += depth_step_x
+                pixel_index += 1
+            row_a += edge_a_dy
+            row_b += edge_b_dy
+            row_c += edge_c_dy
+            row_depth += depth_step_y
 
     @staticmethod
     def _clip_camera_polygon(vertices):
@@ -720,6 +1033,18 @@ class RenderCore:
         return polygon
 
     @staticmethod
+    def _polygon_outside_clip(vertices):
+        return (
+            all(vertex[0] < -vertex[3] for vertex in vertices)
+            or all(vertex[0] > vertex[3] for vertex in vertices)
+            or all(vertex[1] < -vertex[3] for vertex in vertices)
+            or all(vertex[1] > vertex[3] for vertex in vertices)
+            or all(vertex[2] < -vertex[3] for vertex in vertices)
+            or all(vertex[2] > vertex[3] for vertex in vertices)
+            or all(vertex[3] <= 1e-8 for vertex in vertices)
+        )
+
+    @staticmethod
     def _clip_camera_line(point_a, point_b):
         start = list(point_a)
         end = list(point_b)
@@ -759,8 +1084,31 @@ class RenderCore:
 
             if mesh.faces:
                 for face, face_color in zip(mesh.faces, mesh.face_colors):
+                    if mesh.cull_backfaces:
+                        face_clip_vertices = [
+                            clip_vertices[index] for index in face
+                        ]
+                        if all(vertex[3] > 1e-8 for vertex in face_clip_vertices):
+                            ndc = [
+                                (vertex[0] / vertex[3], vertex[1] / vertex[3])
+                                for vertex in face_clip_vertices
+                            ]
+                            ndc_area = (
+                                (ndc[1][0] - ndc[0][0])
+                                * (ndc[2][1] - ndc[0][1])
+                                - (ndc[1][1] - ndc[0][1])
+                                * (ndc[2][0] - ndc[0][0])
+                            )
+                            if ndc_area <= 0.0:
+                                continue
+                    else:
+                        face_clip_vertices = [
+                            clip_vertices[index] for index in face
+                        ]
+                    if self._polygon_outside_clip(face_clip_vertices):
+                        continue
                     polygon = self._clip_camera_polygon(
-                        [clip_vertices[index] for index in face]
+                        face_clip_vertices
                     )
                     if len(polygon) < 3:
                         continue
@@ -802,6 +1150,119 @@ class RenderCore:
                         screen_points[1][1],
                         color,
                     )
+        self.batch_queue.clear()
+
+
+class PygameRenderCore(RenderCore):
+    """Triangle renderer using Pygame's native polygon rasterizer."""
+
+    def __init__(self, width, height):
+        import pygame
+
+        super().__init__(width, height)
+        self._pygame = pygame
+        self.surface = pygame.Surface((self.width, self.height), depth=24)
+
+    def clear(self, r=0, g=0, b=0):
+        self.surface.fill((
+            max(0, min(255, int(r))),
+            max(0, min(255, int(g))),
+            max(0, min(255, int(b))),
+        ))
+
+    def flush(self, view_projection_matrix):
+        triangles = []
+        lines = []
+        pygame = self._pygame
+        for mesh, model_matrix, color in self.batch_queue:
+            model_view_projection = view_projection_matrix.multiply(model_matrix)
+            clip_vertices = [
+                model_view_projection.transform_vec4(vertex)
+                for vertex in mesh.vertices
+            ]
+            if mesh.faces:
+                for face, face_color in zip(mesh.faces, mesh.face_colors):
+                    face_vertices = [clip_vertices[index] for index in face]
+                    if self._polygon_outside_clip(face_vertices):
+                        continue
+                    if mesh.cull_backfaces and all(
+                        vertex[3] > 1e-8 for vertex in face_vertices
+                    ):
+                        ndc = [
+                            (vertex[0] / vertex[3], vertex[1] / vertex[3])
+                            for vertex in face_vertices
+                        ]
+                        ndc_area = (
+                            (ndc[1][0] - ndc[0][0])
+                            * (ndc[2][1] - ndc[0][1])
+                            - (ndc[1][1] - ndc[0][1])
+                            * (ndc[2][0] - ndc[0][0])
+                        )
+                        if ndc_area <= 0.0:
+                            continue
+
+                    polygon = self._clip_camera_polygon(face_vertices)
+                    if len(polygon) < 3:
+                        continue
+                    projected = [
+                        (
+                            (x / w + 1.0) * self.half_w,
+                            (1.0 - y / w) * self.half_h,
+                            z / w,
+                        )
+                        for x, y, z, w in polygon
+                    ]
+                    for index in range(1, len(projected) - 1):
+                        points = (
+                            projected[0],
+                            projected[index],
+                            projected[index + 1],
+                        )
+                        triangles.append((
+                            sum(point[2] for point in points) / 3.0,
+                            face_color,
+                            tuple(
+                                (round(point[0]), round(point[1]))
+                                for point in points
+                            ),
+                        ))
+            else:
+                for index_a, index_b in mesh.edges:
+                    clipped = self._clip_camera_line(
+                        clip_vertices[index_a],
+                        clip_vertices[index_b],
+                    )
+                    if clipped is None:
+                        continue
+                    projected = [
+                        (
+                            (x / w + 1.0) * self.half_w,
+                            (1.0 - y / w) * self.half_h,
+                            z / w,
+                        )
+                        for x, y, z, w in clipped
+                    ]
+                    lines.append((
+                        (projected[0][2] + projected[1][2]) * 0.5,
+                        color,
+                        tuple(
+                            (round(point[0]), round(point[1]))
+                            for point in projected
+                        ),
+                    ))
+
+        for _depth, color, points in sorted(
+            triangles,
+            key=lambda triangle: triangle[0],
+            reverse=True,
+        ):
+            pygame.draw.polygon(self.surface, color, points)
+        for _depth, color, points in sorted(
+            lines,
+            key=lambda line: line[0],
+            reverse=True,
+        ):
+            pygame.draw.line(self.surface, color, points[0], points[1])
         self.batch_queue.clear()
 
 

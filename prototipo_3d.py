@@ -1,17 +1,23 @@
 import math
+import os
 
 import pygame
 
 from motor3d import (
+    AdaptiveQualityController,
     Camera3D,
     Mat4,
-    RenderCore,
+    PygameRenderCore,
     Vec3,
+    VoxelInventory,
     VoxelPlayer,
+    BLOCK_NAMES,
     create_box_mesh,
     create_ellipsoid_mesh,
     create_voxel_terrain,
+    VoxelTerrainMesh,
 )
+from savegame import load_game, save_game
 
 
 QUALITY_LEVELS = (
@@ -27,13 +33,49 @@ JOYSTICK_RADIUS = 62
 def main():
     pygame.init()
     screen = pygame.display.set_mode((960, 640), pygame.RESIZABLE)
+    scaled_surface = pygame.Surface(screen.get_size(), depth=24)
     pygame.display.set_caption("Arxez Engine - Prototipo 3D")
     clock = pygame.time.Clock()
     font = pygame.font.Font(None, 24)
 
+    save_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "arxez_save.json",
+    )
     terrain = create_voxel_terrain(12, 12)
+    inventory = VoxelInventory()
     camera = Camera3D()
     player = VoxelPlayer(terrain)
+    quality_index = INITIAL_QUALITY
+    action_message = ""
+    try:
+        saved_game = load_game(save_path)
+        if saved_game is not None:
+            terrain_data = saved_game["terrain"]
+            terrain = VoxelTerrainMesh(
+                terrain_data["width"],
+                terrain_data["depth"],
+                terrain_data["blocks"].keys(),
+                terrain_data["offset_y"],
+                block_types=terrain_data["blocks"],
+                fluid_levels=terrain_data["fluid_levels"],
+            )
+            player_data = saved_game["player"]
+            player.position = Vec3(*player_data["position"])
+            player.velocity_y = player_data["velocity_y"]
+            player.grounded = player_data["grounded"]
+            player.yaw = player_data["yaw"]
+            camera.yaw = player_data["camera_yaw"]
+            camera.pitch = player_data["camera_pitch"]
+
+            inventory_data = saved_game["inventory"]
+            inventory.counts.update(inventory_data["counts"])
+            inventory.selected_type = inventory_data["selected_type"]
+            quality_index = saved_game["quality_index"]
+            action_message = "Partida cargada"
+    except (OSError, ValueError) as error:
+        action_message = f"No se pudo cargar el guardado: {error}"
+
     camera.follow(player.position, distance=6.0, height=0.6, look_height=1.15)
     avatar_parts = (
         (create_ellipsoid_mesh(0.30, 0.42, 0.20, (40, 130, 220)), Vec3(0, 1.02, 0), 0),
@@ -54,9 +96,10 @@ def main():
         (create_box_mesh(0.075, 0.07, 0.075, (220, 165, 125)), Vec3(0, 1.59, -0.24), 0),
         (create_box_mesh(0.095, 0.025, 0.025, (135, 65, 65)), Vec3(0, 1.49, -0.235), 0),
     )
-    quality_index = INITIAL_QUALITY
-    _, frame_width, frame_height = QUALITY_LEVELS[quality_index]
-    renderer = RenderCore(frame_width, frame_height)
+    quality_controller = AdaptiveQualityController(quality_index)
+    render_quality_index = quality_controller.current_index
+    _, frame_width, frame_height = QUALITY_LEVELS[render_quality_index]
+    renderer = PygameRenderCore(frame_width, frame_height)
     projection = Mat4.perspective(60.0, frame_width / frame_height, 0.1, 80.0)
 
     joystick_finger = None
@@ -64,6 +107,8 @@ def main():
     quality_finger = None
     jump_finger = None
     action_finger = None
+    inventory_finger = None
+    save_finger = None
     mouse_joystick = False
     mouse_look = False
     joystick_x = 0.0
@@ -71,8 +116,13 @@ def main():
     jump_requested = False
     mine_requested = False
     place_requested = False
+    inventory_cycle_requested = False
+    save_requested = False
+    world_changed = False
+    environment_accumulator = 0.0
+    last_place_block = None
     previous_look = None
-    action_message = ""
+    last_save_ticks = pygame.time.get_ticks()
     running = True
 
     def quality_button_rect(screen_width):
@@ -81,6 +131,13 @@ def main():
 
     def jump_button_rect(screen_width, screen_height):
         return pygame.Rect(screen_width - 104, screen_height - 108, 68, 68)
+
+    def inventory_button_rect(screen_width):
+        return pygame.Rect(12, 14, min(270, screen_width - 24), 46)
+
+    def save_button_rect(screen_width):
+        width = max(1, min(138, screen_width - 24))
+        return pygame.Rect(screen_width - width - 12, 72, width, 42)
 
     def action_button_centers(screen_width, screen_height):
         return {
@@ -96,12 +153,23 @@ def main():
                 return action
         return None
 
-    def select_next_quality():
-        nonlocal quality_index, renderer, projection
-        quality_index = (quality_index + 1) % len(QUALITY_LEVELS)
-        _, width, height = QUALITY_LEVELS[quality_index]
-        renderer = RenderCore(width, height)
+    def set_render_quality(index):
+        nonlocal render_quality_index, renderer, projection
+        render_quality_index = index
+        _, width, height = QUALITY_LEVELS[render_quality_index]
+        renderer = PygameRenderCore(width, height)
         projection = Mat4.perspective(60.0, width / height, 0.1, 80.0)
+
+    def select_next_quality():
+        nonlocal quality_index
+        quality_index = (quality_index + 1) % len(QUALITY_LEVELS)
+        quality_controller.select(quality_index)
+        set_render_quality(quality_controller.current_index)
+
+    def update_adaptive_quality(frame_time_ms):
+        next_index = quality_controller.update(frame_time_ms)
+        if next_index != render_quality_index:
+            set_render_quality(next_index)
 
     def update_joystick(x, y, screen_width, screen_height):
         nonlocal joystick_x, joystick_y
@@ -115,12 +183,18 @@ def main():
 
     while running:
         delta_time = min(clock.tick(30) / 1000.0, 0.1)
+        update_adaptive_quality(clock.get_rawtime())
         screen_width, screen_height = screen.get_size()
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
-            elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                elif event.key == pygame.K_TAB:
+                    inventory_cycle_requested = True
+                elif event.key == pygame.K_F5:
+                    save_requested = True
             elif event.type == pygame.FINGERDOWN:
                 x = int(event.x * screen_width)
                 y = int(event.y * screen_height)
@@ -131,6 +205,12 @@ def main():
                 elif action == "place":
                     place_requested = True
                     action_finger = event.finger_id
+                elif inventory_button_rect(screen_width).collidepoint(x, y):
+                    inventory_finger = event.finger_id
+                    inventory.select_next_available()
+                elif save_button_rect(screen_width).collidepoint(x, y):
+                    save_finger = event.finger_id
+                    save_requested = True
                 elif jump_button_rect(screen_width, screen_height).collidepoint(x, y):
                     jump_finger = event.finger_id
                     jump_requested = True
@@ -152,6 +232,10 @@ def main():
                     continue
                 elif event.finger_id == quality_finger:
                     continue
+                elif event.finger_id == inventory_finger:
+                    continue
+                elif event.finger_id == save_finger:
+                    continue
                 elif event.finger_id == look_finger and previous_look is not None:
                     camera.look(x - previous_look[0], y - previous_look[1])
                     previous_look = (x, y)
@@ -168,6 +252,10 @@ def main():
                     jump_finger = None
                 if event.finger_id == action_finger:
                     action_finger = None
+                if event.finger_id == inventory_finger:
+                    inventory_finger = None
+                if event.finger_id == save_finger:
+                    save_finger = None
             elif event.type == pygame.MOUSEBUTTONDOWN:
                 action = action_button_at(
                     *event.pos, screen_width, screen_height
@@ -176,6 +264,14 @@ def main():
                     mine_requested = True
                 elif event.button == 1 and action == "place":
                     place_requested = True
+                elif event.button == 1 and save_button_rect(
+                    screen_width
+                ).collidepoint(event.pos):
+                    save_requested = True
+                elif event.button == 1 and inventory_button_rect(
+                    screen_width
+                ).collidepoint(event.pos):
+                    inventory.select_next_available()
                 elif event.button == 1 and jump_button_rect(
                     screen_width, screen_height
                 ).collidepoint(event.pos):
@@ -205,6 +301,9 @@ def main():
                     mouse_look = False
                     previous_look = None
 
+        if inventory_cycle_requested:
+            inventory.select_next_available()
+            inventory_cycle_requested = False
         keys = pygame.key.get_pressed()
         move_forward = (
             float(keys[pygame.K_w] or keys[pygame.K_UP])
@@ -238,29 +337,75 @@ def main():
                 ),
                 max_distance=8.0,
             )
-            if target is None:
-                action_message = "No hay bloques al alcance"
-            elif mine_requested:
-                hit_block, _place_block = target
-                action_message = (
-                    "Bloque minado"
-                    if terrain.remove_block(hit_block)
-                    else "No se pudo minar"
-                )
-            else:
-                _hit_block, place_block = target
-                if place_block is None or not terrain.block_in_bounds(place_block):
+            if mine_requested:
+                if target is None:
+                    action_message = "No hay bloques al alcance"
+                else:
+                    hit_block, place_hint = target
+                    block_type = terrain.remove_block(hit_block)
+                    if block_type is None:
+                        action_message = "No se pudo minar"
+                    else:
+                        inventory.add(block_type)
+                        world_changed = True
+                        if (
+                            place_hint is not None
+                            and terrain.block_in_bounds(place_hint)
+                        ):
+                            last_place_block = place_hint
+                        action_message = f"+1 {BLOCK_NAMES[block_type]}"
+            elif place_requested:
+                place_block = target[1] if target is not None else last_place_block
+                if place_block is None:
+                    action_message = "No hay espacio para colocar"
+                elif not terrain.block_in_bounds(place_block):
                     action_message = "No hay espacio para colocar"
                 elif player.intersects_block(terrain, place_block):
                     action_message = "No puedes colocarlo sobre el personaje"
+                elif inventory.count(inventory.selected_type) <= 0:
+                    action_message = "No tienes bloques de ese tipo"
                 else:
-                    action_message = (
-                        "Bloque colocado"
-                        if terrain.add_block(place_block)
-                        else "Ese espacio ya está ocupado"
-                    )
+                    if inventory.place_block(terrain, player, place_block):
+                        last_place_block = None
+                        world_changed = True
+                        action_message = "Bloque colocado"
+                    else:
+                        action_message = "Ese espacio ya está ocupado"
         mine_requested = False
         place_requested = False
+
+        environment_accumulator += delta_time
+        if environment_accumulator >= 0.4:
+            if terrain.flow_fluids(max_updates=12):
+                world_changed = True
+            environment_accumulator = 0.0
+
+        current_ticks = pygame.time.get_ticks()
+        if (
+            save_requested
+            or (
+                world_changed
+                and current_ticks - last_save_ticks >= 1_000
+            )
+            or current_ticks - last_save_ticks >= 15_000
+        ):
+            try:
+                save_game(
+                    save_path,
+                    terrain,
+                    player,
+                    inventory,
+                    camera,
+                    quality_index,
+                )
+            except (OSError, ValueError) as error:
+                action_message = f"No se pudo guardar: {error}"
+            else:
+                if save_requested:
+                    action_message = "Partida guardada"
+                last_save_ticks = current_ticks
+                world_changed = False
+        save_requested = False
 
         renderer.clear(8, 13, 22)
         view_projection = projection.multiply(camera.view_matrix())
@@ -291,12 +436,14 @@ def main():
             )
             renderer.submit_batch(mesh, model_matrix)
         renderer.flush(view_projection)
-        image = pygame.image.frombuffer(
-            renderer.framebuffer,
-            (renderer.width, renderer.height),
-            "RGB",
+        if scaled_surface.get_size() != screen.get_size():
+            scaled_surface = pygame.Surface(screen.get_size(), depth=24)
+        pygame.transform.smoothscale(
+            renderer.surface,
+            screen.get_size(),
+            scaled_surface,
         )
-        screen.blit(pygame.transform.smoothscale(image, screen.get_size()), (0, 0))
+        screen.blit(scaled_surface, (0, 0))
 
         crosshair_x = screen_width // 2
         crosshair_y = int(screen_height * 0.68)
@@ -336,13 +483,44 @@ def main():
         button_rect = quality_button_rect(screen_width)
         pygame.draw.rect(screen, (24, 42, 48), button_rect, border_radius=10)
         pygame.draw.rect(screen, (180, 230, 210), button_rect, 2, border_radius=10)
-        quality_name, quality_width, quality_height = QUALITY_LEVELS[quality_index]
+        quality_name = QUALITY_LEVELS[quality_index][0]
+        render_quality_name = QUALITY_LEVELS[render_quality_index][0]
+        quality_label = f"Calidad: {quality_name}"
+        if render_quality_index != quality_index:
+            quality_label += f" (auto {render_quality_name})"
         quality_text = font.render(
-            f"Calidad: {quality_name} ({quality_width}x{quality_height})",
+            quality_label,
             True,
             (235, 245, 240),
         )
         screen.blit(quality_text, quality_text.get_rect(center=button_rect.center))
+
+        inventory_rect = inventory_button_rect(screen_width)
+        pygame.draw.rect(screen, (24, 42, 48), inventory_rect, border_radius=10)
+        pygame.draw.rect(
+            screen,
+            (180, 230, 210),
+            inventory_rect,
+            2,
+            border_radius=10,
+        )
+        selected_name = BLOCK_NAMES[inventory.selected_type]
+        inventory_text = font.render(
+            f"{selected_name} x{inventory.count(inventory.selected_type)} "
+            "| toca/Tab para cambiar",
+            True,
+            (235, 245, 240),
+        )
+        screen.blit(
+            inventory_text,
+            inventory_text.get_rect(center=inventory_rect.center),
+        )
+
+        save_rect = save_button_rect(screen_width)
+        pygame.draw.rect(screen, (24, 42, 48), save_rect, border_radius=10)
+        pygame.draw.rect(screen, (180, 230, 210), save_rect, 2, border_radius=10)
+        save_text = font.render("GUARDAR", True, (235, 245, 240))
+        screen.blit(save_text, save_text.get_rect(center=save_rect.center))
 
         pygame.draw.circle(
             screen,
@@ -361,17 +539,30 @@ def main():
             22,
         )
         help_text = font.render(
-            "Joystick: mover | arrastra: mirar | SALTO: brincar | "
-            "MINAR/PONER: editar terreno",
+            "Joystick: mover | arrastra: mirar | SALTO: brincar",
             True,
             (235, 245, 240),
         )
-        screen.blit(help_text, (16, 16))
+        screen.blit(help_text, (16, 68))
         if action_message:
             message = font.render(action_message, True, (255, 235, 170))
-            screen.blit(message, (16, 44))
+            screen.blit(message, (16, 94))
         pygame.display.flip()
 
+    try:
+        save_game(
+            save_path,
+            terrain,
+            player,
+            inventory,
+            camera,
+            quality_index,
+        )
+    except (OSError, ValueError) as error:
+        pygame.quit()
+        raise RuntimeError(
+            f"No se pudo guardar la partida al salir: {error}"
+        ) from error
     pygame.quit()
 
 
